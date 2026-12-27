@@ -1,0 +1,125 @@
+name: Sync Upstream and Publish GHCR Image
+
+on:
+  schedule:
+    # Check upstream jackotom/hongguo-drama every 6 hours
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: 'Force rebuild even if current upstream SHA is already published'
+        type: boolean
+        default: false
+
+concurrency:
+  group: sync-and-publish-ghcr
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Sync fork main branch with upstream (best effort)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/${{ github.repository }}/merge-upstream" -f branch=main || echo "Skipping merge-upstream (will still build directly from upstream main)."
+
+      - name: Checkout upstream repository
+        uses: actions/checkout@v4
+        with:
+          repository: jackotom/hongguo-drama
+          ref: main
+
+      - name: Resolve upstream metadata
+        id: meta
+        run: |
+          sha="$(git rev-parse HEAD)"
+          short_sha="$(git rev-parse --short=7 HEAD)"
+          full_version="$(node -p "require('./package.json').version")"
+          public_version="$(node -p "require('./package.json').version.replace(/\.0$/, '')")"
+          image_name="ghcr.io/$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')/hongguo-drama"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
+          echo "full_version=$full_version" >> "$GITHUB_OUTPUT"
+          echo "public_version=$public_version" >> "$GITHUB_OUTPUT"
+          echo "image_name=$image_name" >> "$GITHUB_OUTPUT"
+          echo "Upstream: $public_version ($sha) -> $image_name"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check if image for current upstream SHA already exists
+        id: check
+        run: |
+          if [[ "${{ inputs.force_build }}" == "true" ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "Force build requested."
+            exit 0
+          fi
+          if docker manifest inspect "${{ steps.meta.outputs.image_name }}:sha-${{ steps.meta.outputs.short_sha }}" >/dev/null 2>&1; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "Image already exists for sha-${{ steps.meta.outputs.short_sha }}, skipping build."
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "New upstream commit detected, will build and push."
+          fi
+
+      - name: Restore cached Linux media tools
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/cache@v4
+        id: media
+        with:
+          path: ${{ runner.temp }}/linux-media
+          key: linux-x64-media-${{ hashFiles('scripts/build-ffmpeg-source-linux.sh', 'scripts/build-librempeg-source.sh', 'scripts/librempeg-videotoolbox-prototype.patch', 'scripts/prepare-nv-codec-headers.sh') }}
+
+      - name: Prepare Linux media tools (reuse release or build from source)
+        if: steps.check.outputs.should_build == 'true' && steps.media.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if python3 scripts/reuse-release-media.py linux-x64 "$RUNNER_TEMP/linux-media"; then
+            echo "Reused pinned upstream release media binaries."
+          else
+            echo "Fallback to building ffmpeg & librempeg from source..."
+            sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config nasm curl git python3
+            bash scripts/build-ffmpeg-source-linux.sh "$RUNNER_TEMP/linux-media/ffmpeg" 4
+            bash scripts/build-librempeg-source.sh "$RUNNER_TEMP/linux-media/librempeg" linux-x64 4
+          fi
+
+      - name: Stage Linux media tools for Docker build
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          mkdir -p build/ffmpeg/linux-x64
+          cp "$RUNNER_TEMP/linux-media/ffmpeg/artifacts/bin/"* build/ffmpeg/linux-x64/
+          cp "$RUNNER_TEMP/linux-media/librempeg/artifacts/bin/"* build/ffmpeg/linux-x64/
+
+      - name: Build and push Docker image to GHCR
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          IMG="${{ steps.meta.outputs.image_name }}"
+          VER="${{ steps.meta.outputs.public_version }}"
+          FULL_VER="${{ steps.meta.outputs.full_version }}"
+          SHA="${{ steps.meta.outputs.sha }}"
+          SHORT_SHA="${{ steps.meta.outputs.short_sha }}"
+          docker build \
+            --platform linux/amd64 \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.version=$FULL_VER" \
+            --label "org.opencontainers.image.revision=$SHA" \
+            -t "$IMG:latest" \
+            -t "$IMG:$VER" \
+            -t "$IMG:sha-$SHORT_SHA" \
+            .
+          docker push "$IMG:latest"
+          docker push "$IMG:$VER"
+          docker push "$IMG:sha-$SHORT_SHA"
