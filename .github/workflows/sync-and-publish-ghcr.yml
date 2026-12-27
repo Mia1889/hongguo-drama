@@ -2,8 +2,8 @@ name: Sync Upstream and Publish GHCR Image
 
 on:
   schedule:
-    # Check upstream jackotom/hongguo-drama every 6 hours
-    - cron: '0 */6 * * *'
+    # Check upstream jackotom/hongguo-drama once daily (04:00 UTC+8 / 20:00 UTC)
+    - cron: '0 20 * * *'
   workflow_dispatch:
     inputs:
       force_build:
