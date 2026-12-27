@@ -103,6 +103,51 @@ jobs:
           cp "$RUNNER_TEMP/linux-media/ffmpeg/artifacts/bin/"* build/ffmpeg/linux-x64/
           cp "$RUNNER_TEMP/linux-media/librempeg/artifacts/bin/"* build/ffmpeg/linux-x64/
 
+      - name: Apply reverse-proxy and optional no-auth patches
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          node - <<'EOF'
+          const fs = require('node:fs');
+
+          // 1. Patch server/index.cjs: support X-Forwarded-Host and HONGGUO_DISABLE_ORIGIN_CHECK
+          const indexPath = 'server/index.cjs';
+          let indexCode = fs.readFileSync(indexPath, 'utf8');
+          const originTarget = "if (origin.host !== request.headers.host || !['http:', 'https:'].includes(origin.protocol)) throw fail('只允许同源请求', 403);";
+          if (!indexCode.includes(originTarget)) {
+            throw new Error('Failed to locate assertSameOrigin check in server/index.cjs');
+          }
+          const originReplacement = [
+            "const disableOrigin = /^(?:1|true|yes|on)$/i.test(String(process.env.HONGGUO_DISABLE_ORIGIN_CHECK || '').trim());",
+            "const forwardedHost = String(request.headers['x-forwarded-host'] || '').split(',')[0].trim();",
+            "const allowedHosts = [request.headers.host, forwardedHost].filter(Boolean);",
+            "if (!disableOrigin && (!allowedHosts.includes(origin.host) || !['http:', 'https:'].includes(origin.protocol))) throw fail('只允许同源请求', 403);"
+          ].join(' ');
+          indexCode = indexCode.replace(originTarget, originReplacement);
+          fs.writeFileSync(indexPath, indexCode, 'utf8');
+
+          // 2. Patch server/auth.cjs: support optional HONGGUO_NO_AUTH=true
+          const authPath = 'server/auth.cjs';
+          let authCode = fs.readFileSync(authPath, 'utf8');
+          const validateTarget = 'function validateAuthOptions({ token, username, password } = {}) {';
+          const createTarget = 'function createAuth({ token, username, password, now = Date.now, sessionSecret, onRotateSecret } = {}) {';
+          if (!authCode.includes(validateTarget) || !authCode.includes(createTarget)) {
+            throw new Error('Failed to locate auth functions in server/auth.cjs');
+          }
+          const noAuthHelper = "function isNoAuthEnabled() { return /^(?:1|true|yes|on)$/i.test(String(process.env.HONGGUO_NO_AUTH || '').trim()); }\n\n";
+          authCode = authCode.replace(
+            validateTarget,
+            noAuthHelper + validateTarget + '\n  if (isNoAuthEnabled()) return { hasToken: false, hasPassword: false };'
+          );
+          authCode = authCode.replace(
+            createTarget,
+            createTarget + '\n  if (isNoAuthEnabled()) {\n    const bypass = () => true;\n    bypass.hasToken = false;\n    bypass.hasPassword = true;\n    bypass.unauthorizedMessage = "";\n    bypass.hasCookieSession = () => true;\n    bypass.login = () => "no-auth-session";\n    bypass.logout = () => true;\n    bypass.cookieHeader = () => "";\n    return bypass;\n  }'
+          );
+          fs.writeFileSync(authPath, authCode, 'utf8');
+          console.log('Successfully applied reverse-proxy and optional no-auth patches.');
+          EOF
+          node -c server/index.cjs
+          node -c server/auth.cjs
+
       - name: Build and push Docker image to GHCR
         if: steps.check.outputs.should_build == 'true'
         run: |
